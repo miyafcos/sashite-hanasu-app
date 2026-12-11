@@ -1,0 +1,6 @@
+/captures/
+/test-output/
+__pycache__/
+.pytest_cache/
+app/src-tauri/target/
+app/src-tauri/gen/

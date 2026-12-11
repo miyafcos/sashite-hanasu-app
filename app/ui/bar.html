@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>指して話す (録音中)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none }
+  .bar { box-sizing: border-box; height: calc(100% - 4px); margin: 2px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px;
+    background: rgba(32, 33, 36, .94); color: #fff; border-radius: 999px; font: 13px/1 system-ui, "Segoe UI", "Yu Gothic UI", sans-serif; white-space: nowrap }
+  .rec { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; min-width: 58px }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #e53935; animation: blink 1.2s infinite; flex: none }
+  @keyframes blink { 50% { opacity: .35 } }
+  .tools { display: flex; background: rgba(255, 255, 255, .1); border-radius: 999px; padding: 2px; gap: 2px }
+  button { border: 0; background: transparent; color: #fff; font: inherit; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px }
+  button:hover { background: rgba(255, 255, 255, .18) }
+  .tools button, #undo { width: 34px; height: 30px; padding: 0 }
+  .tools button[aria-pressed="true"] { background: #fff; color: #202124 }
+  svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+  .count { box-sizing: border-box; min-width: 24px; height: 24px; padding: 0 5px; border: 2px solid #ef5350; border-radius: 12px;
+    display: inline-flex; align-items: center; justify-content: center; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0 4px }
+  .stop { background: #e53935; height: 30px; padding: 0 12px 0 10px }
+  .stop:hover { background: #c62828 }
+  .stop svg { width: 12px; height: 12px; fill: currentColor; stroke: none }
+  .problem .dot { background: #fbbc04 }
+  .warn #time { color: #fdd663; font-weight: 600 }
+</style>
+<div class="bar" id="bar">
+  <span class="rec" title="録音中"><span class="dot"></span><span id="time">0:00</span></span>
+  <span class="tools" role="group" aria-label="指し方">
+    <button type="button" data-tool="point" title="指す — クリックした所に印 (Alt+1)" aria-label="指す">
+      <svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none"/></svg>
+    </button>
+    <button type="button" data-tool="box" title="囲む — ドラッグで四角く囲む (Alt+2)" aria-label="囲む">
+      <svg viewBox="0 0 20 20"><rect x="3" y="4.5" width="14" height="11" rx="1" stroke-dasharray="3 2.2"/></svg>
+    </button>
+    <button type="button" data-tool="trace" title="なぞる — ドラッグで線を引く (Alt+3)" aria-label="なぞる">
+      <svg viewBox="0 0 20 20"><path d="M2.5 13.5c2-4 3.5-4 5 0s3 4 5 0 3-4 5-.5"/></svg>
+    </button>
+    <button type="button" data-tool="operate" title="操作も — アプリをふつうに操作しながら、押した所も記録 (Alt+4)" aria-label="操作も">
+      <svg viewBox="0 0 20 20"><path d="M6 3.5v11.5l3-2.8 2.1 4.6 2-.9-2.1-4.5h4.1z" fill="currentColor" stroke-width="1.2"/></svg>
+    </button>
+  </span>
+  <span class="count" id="count" title="付けた印の数">0</span>
+  <button type="button" id="undo" title="最後の印を取り消す (Alt+Backspace)" aria-label="取り消す">
+    <svg viewBox="0 0 20 20"><path d="M7.5 5 3.5 9l4 4"/><path d="M4 9h7.5a4.5 4.5 0 0 1 0 9H9"/></svg>
+  </button>
+  <button type="button" class="stop" id="stop" title="録音を止める (Alt+S)"><svg viewBox="0 0 12 12"><rect width="12" height="12" rx="2"/></svg><span id="stop-text">止める</span></button>
+</div>
+<script src="bridge.js"></script>
+<script>
+"use strict";
+let started = Date.now();
+let tool = "point";
+let limitMs = 0;
+let silenceLeft = null;
+const LIMIT_WARN_MS = 5 * 60_000;
+const NAMES = {point: "指す", box: "囲む", trace: "なぞる", operate: "操作も"};
+
+function show() {
+  for (const b of document.querySelectorAll("[data-tool]")) b.setAttribute("aria-pressed", String(b.dataset.tool === tool));
+}
+
+const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+// ふだんは経過時間。自動で止まる前は、止まるまでの残りを出す (60 分の上限・無音 5 分)。
+function tick() {
+  const elapsed = Math.max(0, Date.now() - started);
+  const left = limitMs ? Math.max(0, Math.ceil((limitMs - elapsed) / 1000)) : null;
+  let text = clock(Math.floor(elapsed / 1000));
+  let title = `録音中 (指し方: ${NAMES[tool]})`;
+  if (silenceLeft != null) {
+    text = `無音 あと${silenceLeft}秒`;
+    title = `無音が続いています。${silenceLeft} 秒で自動で止まります (話すか、印を付けると続きます)`;
+  } else if (left != null && limitMs - elapsed <= LIMIT_WARN_MS) {
+    text = `残り ${clock(left)}`;
+    title = `60 分の上限まで、あと ${clock(left)} で自動で止まります`;
+  }
+  document.getElementById("time").textContent = text;
+  document.querySelector(".rec").title = title;
+  document.getElementById("bar").classList.toggle("warn", text !== clock(Math.floor(elapsed / 1000)));
+}
+
+for (const b of document.querySelectorAll("[data-tool]")) {
+  b.addEventListener("click", () => { tool = b.dataset.tool; show(); tick(); call("set_tool", {tool}); });
+}
+document.getElementById("undo").addEventListener("click", () => call("undo"));
+document.getElementById("stop").addEventListener("click", event => {
+  event.currentTarget.disabled = true;
+  document.getElementById("stop-text").textContent = "止めています…";
+  call("stop");
+});
+listen("bar", state => {
+  if (state.started_ms) started = state.started_ms;
+  if (state.tool) tool = state.tool;
+  if (state.limit_ms) limitMs = state.limit_ms;
+  silenceLeft = state.silence_left_s ?? null;
+  document.getElementById("count").textContent = String(state.count ?? 0);
+  document.getElementById("stop").title = `録音を止める (${state.hotkey || "Alt+S"})`;
+  document.getElementById("bar").classList.toggle("problem", Boolean(state.error));
+  document.getElementById("bar").title = state.error ? "問題: " + state.error : "";
+  show();
+  tick();
+});
+show();
+tick();
+setInterval(tick, 500);
+</script>
+</html>

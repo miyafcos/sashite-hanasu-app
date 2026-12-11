@@ -1,0 +1,8 @@
+{
+  "productName": "sashite-hanasu",
+  "version": "0.1.0",
+  "identifier": "io.github.miyafcos.sashite-hanasu",
+  "build": { "frontendDist": "../ui" },
+  "app": { "withGlobalTauri": true, "windows": [], "security": { "csp": null } },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

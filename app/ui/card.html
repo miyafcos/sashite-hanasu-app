@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>指して話す</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden }
+  .card { box-sizing: border-box; height: calc(100% - 8px); margin: 4px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+    background: #fff; color: #1f2328; border: 1px solid #d8dee4; border-radius: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
+    font: 13px/1.5 system-ui, "Segoe UI", "Yu Gothic UI", Meiryo, sans-serif }
+  .head { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px }
+  .head .close { margin-left: auto }
+  .state { margin: 0; color: #3d444d }
+  .path { margin: 0; padding: 6px 8px; background: #f6f8fa; border-radius: 6px; font: 11.5px/1.45 ui-monospace, Consolas, monospace;
+    overflow-wrap: anywhere; user-select: all; max-height: 3.2em; overflow: auto }
+  .problem { margin: 0; color: #a50e0e; font-size: 12px; white-space: pre-wrap; max-height: 3em; overflow: auto }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto }
+  button { padding: 5px 11px; border: 1px solid #d8dee4; border-radius: 8px; background: #fff; color: #1f2328; font: inherit; cursor: pointer }
+  button:hover { background: #eef2f6 }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff }
+  button.primary:hover { background: #1a5fd0 }
+  button[disabled] { opacity: .45; cursor: default }
+  .close { border: 0; padding: 2px 8px; font-size: 16px; line-height: 1 }
+  .spin { width: 10px; height: 10px; border: 2px solid #1f6feb; border-right-color: transparent; border-radius: 50%; animation: r 1s linear infinite }
+  @keyframes r { to { transform: rotate(360deg) } }
+</style>
+<div class="card">
+  <div class="head"><span id="icon" class="spin"></span><span id="title">保存しました</span>
+    <button type="button" class="close" id="close" title="閉じる">×</button></div>
+  <p class="state" id="state">書き起こしています…</p>
+  <p class="path" id="path" hidden></p>
+  <p class="problem" id="problem" hidden></p>
+  <div class="actions" id="actions"></div>
+</div>
+<script src="bridge.js"></script>
+<script>
+"use strict";
+// 録音の終わりのカード。書き起こしが済むのを待って、AI に渡すパスを出す。
+const q = new URLSearchParams(location.search);
+const $ = id => document.getElementById(id);
+let closeTimer;
+
+function button(label, onclick, primary) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  if (primary) b.className = "primary";
+  b.addEventListener("click", onclick);
+  return b;
+}
+
+function problem(text) {
+  $("problem").hidden = !text;
+  $("problem").textContent = text || "";
+}
+
+function closeMe() { call("close_me"); }
+
+function done(session) {
+  $("icon").className = "";
+  $("icon").textContent = ["complete"].includes(session.status) ? "✓" : "!";
+  const gaps = session.status === "complete_with_gaps";
+  $("title").textContent = session.status === "complete" ? "書き起こしができました"
+    : gaps ? "できました (欠けあり)" : "書き起こしできませんでした";
+  $("state").textContent = session.md ? `指した ${session.points ?? 0} 件。パスを AI に貼り付けます。`
+    : (session.transcribe_error || session.error || "記録の一覧で「書き起こしをやり直す」を押してください。");
+  $("path").hidden = !session.md;
+  $("path").textContent = session.md || "";
+  const actions = [];
+  if (session.md) {
+    actions.push(button("パスをコピー", async event => {
+      const b = event.currentTarget;
+      try { await copyText(session.md); b.textContent = "コピーしました ✓"; }
+      catch (error) { b.textContent = "コピーできませんでした"; problem(String(error)); }
+      clearTimeout(closeTimer);
+      closeTimer = setTimeout(closeMe, 4000);
+    }, true));
+  }
+  if (session.review) actions.push(button("見返し", () => call("open_path", {path: session.review}).catch(e => problem(String(e)))));
+  if (session.folder) actions.push(button("フォルダ", () => call("open_path", {path: session.folder}).catch(e => problem(String(e)))));
+  actions.push(button("一覧", () => call("show_hub")));
+  $("actions").replaceChildren(...actions);
+}
+
+async function wait(id) {
+  for (let round = 0; round < 90; round++) {   // 最大でおよそ 30 分
+    try {
+      const reply = await call("wait_session", {id});
+      const session = reply.session || {};
+      if (!["processing", "recording"].includes(session.status) || session.stalled) return done(session);
+      if (session.queued) $("state").textContent = "書き起こしの順番を待っています…";
+    } catch (error) {
+      problem(String(error));
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+  $("state").textContent = "書き起こしに時間がかかっています。終わると記録の一覧に出ます。";
+}
+
+$("close").addEventListener("click", closeMe);
+const error = q.get("error");
+if (error) {
+  $("icon").className = "";
+  $("icon").textContent = "!";
+  $("title").textContent = "録音を始められませんでした";
+  $("state").textContent = error;
+  $("actions").replaceChildren(button("設定を開く", () => call("show_settings"), true));
+} else {
+  problem(q.get("errors") || "");
+  $("actions").replaceChildren(button("フォルダ", () => call("open_path", {path: q.get("folder")})), button("一覧", () => call("show_hub")));
+  if (q.get("id")) void wait(q.get("id"));
+  else $("state").textContent = "受け手から回の番号を受け取れませんでした。";
+}
+</script>
+</html>

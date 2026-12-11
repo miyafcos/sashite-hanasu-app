@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>指して話す (印)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh }
+</style>
+<canvas id="c"></canvas>
+<script src="bridge.js"></script>
+<script>
+"use strict";
+// 画面ごとの透明な板。クリックは下のアプリに素通りし、写真にも写らない (本体が窓に設定する)。
+// 本体から来る座標は、この画面の左上からの物理 px。
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const RED = "#e53935";
+const BLUE = "#1f6feb";
+let marks = [];        // {number, via, points}
+let live = null;       // {tool, points}
+let hover = null;      // [x, y, w, h]
+let hoverTimer;
+
+function fit() {
+  canvas.width = Math.round(innerWidth * devicePixelRatio);
+  canvas.height = Math.round(innerHeight * devicePixelRatio);
+  draw();
+}
+
+function badge(x, y, number) {
+  ctx.beginPath();
+  ctx.arc(x, y, 12 * devicePixelRatio, 0, Math.PI * 2);
+  ctx.fillStyle = RED;
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.font = `bold ${13 * devicePixelRatio}px system-ui, "Segoe UI", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(String(number), x, y + 0.5);
+}
+
+function line(points, width, color, dash) {
+  if (points.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (const [x, y] of points.slice(1)) ctx.lineTo(x, y);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width * devicePixelRatio;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.setLineDash(dash || []);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function box(a, b, color, width, dash) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width * devicePixelRatio;
+  ctx.setLineDash(dash || []);
+  ctx.strokeRect(Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]));
+  ctx.setLineDash([]);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const s = devicePixelRatio;
+  if (hover) {
+    const [x, y, w, h] = hover;
+    ctx.strokeStyle = BLUE;
+    ctx.lineWidth = 2 * s;
+    ctx.setLineDash([6 * s, 4 * s]);
+    ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+  }
+  for (const m of marks) {
+    const p = m.points;
+    if (m.via === "box" && p.length >= 2) {
+      box(p[0], p[1], RED, 3);
+      badge(Math.min(p[0][0], p[1][0]), Math.min(p[0][1], p[1][1]), m.number);
+    } else if (m.via === "trace" && p.length >= 2) {
+      line(p, 3, RED);
+      badge(p[0][0] - 18 * s, p[0][1], m.number);
+    } else {
+      ctx.beginPath();
+      ctx.arc(p[0][0], p[0][1], 18 * s, 0, Math.PI * 2);
+      ctx.strokeStyle = RED;
+      ctx.lineWidth = 3 * s;
+      ctx.stroke();
+      badge(p[0][0] + 26 * s, p[0][1] - 26 * s, m.number);
+    }
+  }
+  if (live && live.points.length >= 2) {
+    if (live.tool === "box") box(live.points[0], live.points[live.points.length - 1], RED, 2, [6 * s, 4 * s]);
+    else line(live.points, 3, RED);
+  }
+}
+
+listen("overlay", message => {
+  switch (message.kind) {
+    case "mark":
+      marks.push({number: message.number, via: message.via, points: message.points});
+      break;
+    case "live":
+      live = {tool: message.tool, points: message.points};
+      break;
+    case "clear_live":
+      live = null;
+      break;
+    case "hover":
+      hover = message.rect;
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => { hover = null; draw(); }, 2500);
+      break;
+    case "undo":
+      marks = marks.filter(m => m.number !== message.number);
+      break;
+  }
+  draw();
+});
+addEventListener("resize", fit);
+fit();
+</script>
+</html>

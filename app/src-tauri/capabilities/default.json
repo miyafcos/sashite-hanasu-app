@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "All windows of the app may use the core APIs and the app's own commands.",
+  "windows": ["*"],
+  "permissions": ["core:default"]
+}

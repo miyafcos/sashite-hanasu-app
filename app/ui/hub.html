@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>指して話す · 記録の一覧</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="hub.css">
+<main>
+  <header class="top">
+    <div>
+      <h1>記録の一覧</h1>
+      <p class="root" id="root">読み込み中…</p>
+    </div>
+    <div class="tools">
+      <input type="search" id="filter" placeholder="アプリの名前・題名・話した言葉で絞る" aria-label="絞り込み">
+      <button type="button" id="reload">更新</button>
+      <button type="button" id="settings">設定</button>
+    </div>
+  </header>
+  <details class="howto">
+    <summary>使い方</summary>
+    <ol>
+      <li>指摘したい画面 (Word・Excel・PDF・ブラウザーなど、どのアプリでも) を出して、<kbd>Alt</kbd>+<kbd>S</kbd> (設定で変えられます) を押します。画面の上に「● 録音中」の帯が出たら話し始めます。</li>
+      <li>話しながら、気になる所をクリックします。押した所に赤い丸と番号が付きます。既定は「指す」で、アプリは動きません。アプリを操作しながら話したいときは、帯で「操作も」に切り替えます (クリックはアプリに届き、押した所も記録されます)。</li>
+      <li>行や余白を指したいときは、帯で「囲む」(ドラッグで四角く囲む) か「なぞる」(ドラッグでなぞる) に切り替えます (<kbd>Alt</kbd>+<kbd>1</kbd>〜<kbd>4</kbd> でも切り替わります)。範囲にかかる行の左端・文字の大きさ・字下げが記録されるので、「ここと、ここのインデントが揃ってない」のような指摘に使えます。</li>
+      <li>マウスを止めた所は青い点線で囲まれます。クリックせずに「ここ」「これ」と言ったときは、その部品が指し先として記録されます (写真は付きません)。</li>
+      <li>指し間違えたら、帯の「↶」(または <kbd>Alt</kbd>+<kbd>Backspace</kbd>) で最後の 1 件を取り消します。取り消した写真は残しません。</li>
+      <li>もう一度 <kbd>Alt</kbd>+<kbd>S</kbd> を押すと止まります。書き起こしが済むと、右下のカードとこの一覧に <code>指摘.md</code> のパスが出ます。「パスをコピー」で AI に貼り付けます。</li>
+      <li>この一覧の各行の「その他」から、名前とメモ・聞き違いの直し・ごみ箱へ移す、ができます。</li>
+    </ol>
+  </details>
+  <p class="message" id="message" role="status" hidden></p>
+  <ol class="list" id="list"></ol>
+</main>
+<script src="bridge.js"></script>
+<script src="hub.js"></script>
+</html>
