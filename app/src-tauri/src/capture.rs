@@ -32,7 +32,11 @@ pub fn capture_then(x: i32, y: i32, w: i32, h: i32, blitted: impl FnOnce()) -> R
         let mem = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+        let copy = || BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+        #[cfg(debug_assertions)]
+        let ok = crate::testport::draw_fixture(mem, x, y).unwrap_or_else(copy);
+        #[cfg(not(debug_assertions))]
+        let ok = copy();
         blitted();
         let mut info = BITMAPINFO::default();
         info.bmiHeader = BITMAPINFOHEADER {

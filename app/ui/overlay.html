@@ -73,6 +73,7 @@ function draw() {
     ctx.setLineDash([]);
   }
   for (const m of marks) {
+    ctx.globalAlpha = m.alpha ?? 1;
     const p = m.points;
     if (m.via === "box" && p.length >= 2) {
       box(p[0], p[1], RED, 3);
@@ -89,22 +90,45 @@ function draw() {
       badge(p[0][0] + 26 * s, p[0][1] - 26 * s, m.number);
     }
   }
+  ctx.globalAlpha = 1;
   if (live && live.points.length >= 2) {
     if (live.tool === "box") box(live.points[0], live.points[live.points.length - 1], RED, 2, [6 * s, 4 * s]);
     else line(live.points, 3, RED);
   }
 }
 
-listen("overlay", message => {
+// 通常の event.listen は宛先が Any で、他の画面宛ての emit_to まで受け取る。
+window.__TAURI__.webviewWindow.getCurrentWebviewWindow().listen("overlay", ({payload: message}) => {
   switch (message.kind) {
-    case "mark":
-      marks.push({number: message.number, via: message.via, points: message.points});
+    case "mark": {
+      const old = marks.find(m => m.number === message.number);
+      if (old) old.points = message.points;
+      else marks.push({number: message.number, via: message.via, points: message.points});
       break;
+    }
+    case "fade": {
+      const old = marks.find(m => m.number === message.number);
+      if (!old) return;
+      const start = performance.now();
+      const fade = () => {
+        if (!marks.includes(old)) return;
+        old.alpha = Math.max(0, 1 - (performance.now() - start) / 150);
+        if (old.alpha > 0) setTimeout(fade, 25);
+        else marks = marks.filter(m => m !== old);
+        draw();
+      };
+      fade();
+      return;
+    }
     case "live":
       live = {tool: message.tool, points: message.points};
       break;
     case "clear_live":
       live = null;
+      break;
+    case "clear_hover":
+      clearTimeout(hoverTimer);
+      hover = null;
       break;
     case "hover":
       hover = message.rect;
@@ -116,7 +140,7 @@ listen("overlay", message => {
       break;
   }
   draw();
-});
+}).then(() => window.__TAURI__.event.emit("overlay-ready", window.__TAURI__.webviewWindow.getCurrentWebviewWindow().label));
 addEventListener("resize", fit);
 fit();
 </script>

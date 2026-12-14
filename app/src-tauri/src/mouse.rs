@@ -12,7 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, MSG,
-    MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
+    MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_QUIT,
 };
 
 pub const POINT: u8 = 0;
@@ -34,6 +34,7 @@ pub enum Input {
     Down(i32, i32),
     Move(i32, i32),
     Up(i32, i32),
+    Wheel(i32, i32),
     /// 操作もの間のクリック (下のアプリにも渡した)。写真はアプリに渡す前に写し始めた物。
     Click(i32, i32, Option<Arc<Shot>>),
 }
@@ -120,6 +121,13 @@ fn settle_before_release() {
     }
 }
 
+// キーの内容は扱わない。最後の入力時刻が単なるポインター移動かを区別する。
+static MOTION_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn was_motion(time: u32) -> bool {
+    MOTION_TIME.load(Ordering::Relaxed) == time
+}
+
 static TOOL: AtomicU8 = AtomicU8::new(POINT);
 static PRESSED: AtomicBool = AtomicBool::new(false);
 /// 見張りが左ボタンを預かってよいか。止めるキー・止めるボタンで、録音の流れを待たずにすぐ下ろす。
@@ -138,7 +146,7 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 static PASS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
-static SINK: Mutex<Option<Sender<Input>>> = Mutex::new(None);
+static SINK: Mutex<Option<Sender<(Input, Option<isize>)>>> = Mutex::new(None);
 /// 画面ごとの範囲 (操作もの写真で、押した画面を写すため)。
 static MONITORS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
 
@@ -167,10 +175,10 @@ fn passes(x: i32, y: i32) -> bool {
     PASS.lock().map(|r| r.iter().any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)).unwrap_or(false)
 }
 
-fn send(input: Input) {
+fn send(input: Input, display: Option<isize>) {
     if let Ok(sink) = SINK.lock() {
         if let Some(tx) = sink.as_ref() {
-            let _ = tx.send(input);
+            let _ = tx.send((input, display));
         }
     }
 }
@@ -294,6 +302,8 @@ pub fn decide_over(kind: u32, x: i32, y: i32, tool: u8, pressed: &AtomicBool, ui
             }
         }
         WM_MOUSEMOVE => (false, Some(Input::Move(x, y))),
+        // そのまま下へ渡す。部品や窓の問い合わせはフックでは行わない。
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (false, Some(Input::Wheel(x, y))),
         _ => (false, None),
     }
 }
@@ -302,15 +312,21 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let kind = wparam.0 as u32;
+        if kind == WM_MOUSEMOVE {
+            MOTION_TIME.store(info.time, Ordering::Relaxed);
+        }
         let ui = kind == WM_LBUTTONDOWN && over_ui(info.pt.x, info.pt.y);
         let (swallow, mut input) = decide_over(kind, info.pt.x, info.pt.y, tool(), &PRESSED, ui);
+        // 押した画面の情報は、写真待ちやキュー待ちの前に取る。部品の照会はしない。
+        let display = matches!(input, Some(Input::Down(..) | Input::Up(..) | Input::Click(..)))
+            .then(|| crate::ui::display_at(info.pt.x, info.pt.y));
         if let Some(Input::Click(x, y, shot)) = input.as_mut() {
             *shot = shot_before_click(*x, *y);
         } else if wparam.0 as u32 == WM_LBUTTONUP && !swallow {
             settle_before_release();
         }
         if let Some(input) = input {
-            send(input);
+            send(input, display);
         }
         if swallow {
             return LRESULT(1);
@@ -324,7 +340,7 @@ pub struct Hook {
 }
 
 impl Hook {
-    pub fn install(sink: Sender<Input>) -> Result<Hook, String> {
+    pub fn install(sink: Sender<(Input, Option<isize>)>) -> Result<Hook, String> {
         *SINK.lock().unwrap() = Some(sink);
         PRESSED.store(false, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
@@ -383,6 +399,9 @@ mod tests {
         assert!(!decide(WM_LBUTTONUP, 5, 5, OPERATE, &pressed).0);
         // 動きは渡す (止めるとマウスが動かなくなる)
         assert!(!decide(WM_MOUSEMOVE, 1, 1, BOX, &pressed).0);
+        for msg in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+            assert!(matches!(decide(msg, 7, 8, TRACE, &pressed), (false, Some(Input::Wheel(7, 8)))));
+        }
     }
 
     #[test]

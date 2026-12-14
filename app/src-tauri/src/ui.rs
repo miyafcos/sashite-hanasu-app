@@ -2,25 +2,32 @@
 use crate::mark::Mon;
 use serde_json::Value;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowRect, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_SHOWNOACTIVATE,
+    SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+pub fn display_at(x: i32, y: i32) -> isize {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).0 as isize }
+}
+
+pub fn measured_monitors(app: &AppHandle) -> Option<Vec<Mon>> {
+    let out: Vec<Mon> = app.available_monitors().ok()?.iter().map(|m| {
+        let (x, y) = (m.position().x, m.position().y);
+        Mon { x, y, w: m.size().width as i32, h: m.size().height as i32, scale: m.scale_factor(), display: display_at(x, y) }
+    }).collect();
+    (!out.is_empty() && out.iter().all(|m| m.display != 0 && m.w > 0 && m.h > 0)).then_some(out)
+}
+
 pub fn monitors(app: &AppHandle) -> Vec<Mon> {
-    let mut out: Vec<Mon> = app
-        .available_monitors()
-        .unwrap_or_default()
-        .iter()
-        .map(|m| Mon { x: m.position().x, y: m.position().y, w: m.size().width as i32, h: m.size().height as i32,
-            scale: m.scale_factor() })
-        .collect();
-    if out.is_empty() {
-        out.push(Mon { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0 });
-    }
-    out
+    // エラーのカードと帯を配置するためだけの仮の領域。録音中の構成判定には使わない。
+    measured_monitors(app).unwrap_or_else(|| vec![Mon { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, display: 0 }])
 }
 
 pub fn primary(app: &AppHandle, mons: &[Mon]) -> Mon {
@@ -31,18 +38,9 @@ pub fn primary(app: &AppHandle, mons: &[Mon]) -> Mon {
         .unwrap_or(mons[0])
 }
 
-pub fn monitor_of(mons: &[Mon], x: i32, y: i32) -> usize {
-    mons.iter()
-        .position(|m| x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h)
-        .unwrap_or_else(|| {
-            // 画面の外なら、いちばん近い画面
-            let dist = |m: &Mon| {
-                let dx = (m.x - x).max(0).max(x - (m.x + m.w - 1));
-                let dy = (m.y - y).max(0).max(y - (m.y + m.h - 1));
-                dx as i64 * dx as i64 + dy as i64 * dy as i64
-            };
-            (0..mons.len()).min_by_key(|&i| dist(&mons[i])).unwrap_or(0)
-        })
+/// 画面を外した直後は列に元の座標が残り得る。隣の画面には割り当てない。
+pub fn monitor_of(mons: &[Mon], x: i32, y: i32) -> Option<usize> {
+    mons.iter().position(|m| x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h)
 }
 
 fn hwnd(win: &WebviewWindow) -> Option<HWND> {
@@ -92,16 +90,44 @@ pub fn is_recording(app: &AppHandle) -> bool {
     app.webview_windows().keys().any(|label| label.starts_with("bar-"))
 }
 
-pub fn open_overlays(app: &AppHandle, gen: u64, mons: &[Mon]) -> Result<(), String> {
-    for (i, m) in mons.iter().enumerate() {
+fn fits(h: HWND, m: Mon) -> bool {
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRect(h, &mut r).is_ok()
+            && r == (RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h - 1 })
+            && windows::Win32::UI::HiDpi::GetDpiForWindow(h) == (m.scale * 96.0).round() as u32
+    }
+}
+
+/// 画面構成が変わって位置や倍率が狂った板は、録音側で作り直すまで非表示にする。
+pub fn open_overlays(app: &AppHandle, gen: u64, mons: &[Mon]) -> Result<Arc<AtomicBool>, String> {
+    let invalid = Arc::new(AtomicBool::new(false));
+    for (i, &m) in mons.iter().enumerate() {
         let win = build(app, &overlay_label(gen, i), "overlay.html", "指して話す (印)").map_err(|e| format!("印の板を出せませんでした: {e}"))?;
         // 画面ちょうどの大きさだと全画面のアプリと見なされることがあるので、下を 1px 空ける。
-        let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
-        let _ = win.set_size(PhysicalSize::new(m.w as u32, (m.h - 1).max(1) as u32));
-        let _ = win.set_ignore_cursor_events(true);
-        passive(&win, false);
+        win.set_position(PhysicalPosition::new(m.x, m.y)).map_err(|e| e.to_string())?;
+        win.set_size(PhysicalSize::new(m.w as u32, (m.h - 1).max(1) as u32)).map_err(|e| e.to_string())?;
+        win.set_ignore_cursor_events(true).map_err(|e| e.to_string())?;
+        let h = hwnd(&win).ok_or("印の板の位置を確認できません")?;
+        let handle = h.0 as isize;
+        let changed = invalid.clone();
+        win.on_window_event(move |event| {
+            use tauri::WindowEvent::*;
+            if matches!(event, Moved(_) | Resized(_) | ScaleFactorChanged { .. }) {
+                let h = HWND(handle as *mut c_void);
+                if !fits(h, m) {
+                    changed.store(true, Ordering::Release);
+                    unsafe { let _ = ShowWindow(h, SW_HIDE); }
+                }
+            }
+        });
+        if fits(h, m) {
+            passive(&win, false);
+        } else {
+            invalid.store(true, Ordering::Release);
+        }
     }
-    Ok(())
+    Ok(invalid)
 }
 
 /// 終わりのカードを閉じる (その回のパスは記録の一覧に残っている)。
@@ -113,9 +139,33 @@ pub fn close_cards(app: &AppHandle) {
     }
 }
 
-pub fn close_overlays(app: &AppHandle) {
+/// 停止時は、声や最後の指摘の保存を待つ前に表示だけを片付ける。
+pub fn hide_boards(app: &AppHandle) {
     for (label, win) in app.webview_windows() {
-        if label.starts_with("overlay-") || label.starts_with("bar-") {
+        if label.starts_with("overlay-") {
+            // 表示にも Win32 の SW_SHOWNOACTIVATE を使うため、停止時も同じ窓を直接隠す。
+            if let Some(h) = hwnd(&win) {
+                unsafe { let _ = ShowWindow(h, SW_HIDE); }
+            } else {
+                let _ = win.hide();
+            }
+        }
+    }
+}
+
+pub fn close_boards(app: &AppHandle) {
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("overlay-") {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    }
+}
+
+pub fn close_overlays(app: &AppHandle) {
+    close_boards(app);
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("bar-") {
             let _ = win.destroy();
         }
     }
@@ -139,14 +189,23 @@ pub fn work_area(mon: &Mon) -> RECT {
 
 /// 録音の帯を、その画面の右下 (タスクトレイのアイコンのすぐ上) に出す。返すのは帯の範囲 (物理 px)。
 pub fn open_bar(app: &AppHandle, gen: u64, mon: &Mon) -> Result<RECT, String> {
+    let win = build(app, &bar_label(gen), "bar.html", "指して話す (録音中)").map_err(|e| format!("録音の帯を出せませんでした: {e}"))?;
+    let rect = place_bar(&win, mon);
+    passive(&win, false);
+    Ok(rect)
+}
+
+pub fn move_bar(app: &AppHandle, gen: u64, mon: &Mon) -> Option<RECT> {
+    app.get_webview_window(&bar_label(gen)).map(|win| place_bar(&win, mon))
+}
+
+fn place_bar(win: &WebviewWindow, mon: &Mon) -> RECT {
     let (w, h) = ((440.0 * mon.scale) as i32, (52.0 * mon.scale) as i32);
     let work = work_area(mon);
     let (x, y) = (work.right - w - (12.0 * mon.scale) as i32, work.bottom - h - (8.0 * mon.scale) as i32);
-    let win = build(app, &bar_label(gen), "bar.html", "指して話す (録音中)").map_err(|e| format!("録音の帯を出せませんでした: {e}"))?;
     let _ = win.set_position(PhysicalPosition::new(x, y));
     let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
-    passive(&win, false);
-    Ok(RECT { left: x, top: y, right: x + w, bottom: y + h })
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 pub fn open_card(app: &AppHandle, mon: &Mon, query: &str) -> Result<(), String> {
@@ -200,7 +259,37 @@ pub fn to_bar(app: &AppHandle, gen: u64, payload: Value) {
     let _ = app.emit_to(bar_label(gen).as_str(), "bar", payload);
 }
 
+/// 試験の入口用。実際の帯に収まって表示されている通知だけを読む。
+pub fn bar_message(app: &AppHandle, gen: u64) -> Option<String> {
+    let win = app.get_webview_window(&bar_label(gen))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    const PROBE: &str = r#"(() => {
+        const el = document.getElementById("notice");
+        if (!el || !el.innerText) return "";
+        const r = el.getBoundingClientRect();
+        return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth
+          ? el.innerText : null;
+    })()"#;
+    win.eval_with_callback(PROBE, move |s| { let _ = tx.send(s); }).ok()?;
+    let text = rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// 記録の一覧に、回が増えた・変わったことを知らせる。
 pub fn sessions_changed(app: &AppHandle) {
     let _ = app.emit_to("hub", "sessions_changed", ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_point_from_a_disconnected_monitor_has_no_destination() {
+        let main = Mon { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, display: 1 };
+        let right = Mon { x: 1920, ..main };
+        assert_eq!(monitor_of(&[main, right], 1922, 500), Some(1));
+        assert_eq!(monitor_of(&[main], 1922, 500), None);
+        assert_eq!(monitor_of(&[main], -1, 500), None);
+    }
 }

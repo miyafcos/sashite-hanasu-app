@@ -4,13 +4,15 @@ use crate::inspect::{short, Inspector, Part, TextLine, Window};
 use crate::ocr;
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mon {
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
     pub scale: f64,
+    /// 画面構成を照合するための HMONITOR。受け手には送らない。
+    pub display: isize,
 }
 
 pub struct Job {
@@ -333,6 +335,10 @@ pub fn run(job: Job) -> Done {
             img
         }
     });
+    #[cfg(debug_assertions)]
+    if let Some(img) = &photo {
+        crate::testport::count_red(job.number, img);
+    }
     let (png, shot_error) = match photo.map(|img| img.png()) {
         Some(Ok(bytes)) => (Some(bytes), None),
         Some(Err(e)) => (None, Some(e)),

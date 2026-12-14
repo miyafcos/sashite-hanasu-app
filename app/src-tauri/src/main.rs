@@ -13,6 +13,7 @@ mod os;
 mod recorder;
 mod settings;
 mod testport;
+mod tracking;
 mod ui;
 
 use recorder::Cmd;

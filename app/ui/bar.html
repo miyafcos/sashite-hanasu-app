@@ -4,8 +4,12 @@
 <title>指して話す (録音中)</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none }
-  .bar { box-sizing: border-box; height: calc(100% - 4px); margin: 2px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px;
+  .bar { box-sizing: border-box; height: calc(100% - 4px); margin: 2px; display: flex; flex-direction: column; justify-content: center; padding: 0 6px 0 12px;
     background: rgba(32, 33, 36, .94); color: #fff; border-radius: 999px; font: 13px/1 system-ui, "Segoe UI", "Yu Gothic UI", sans-serif; white-space: nowrap }
+  .controls { display: flex; align-items: center; gap: 6px }
+  #notice { color: #fdd663; font-size: 12px; line-height: 16px; text-align: center }
+  #notice:empty { display: none }
+  .bar.notice .tools button, .bar.notice #undo, .bar.notice .stop { height: 24px }
   .rec { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; min-width: 58px }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: #e53935; animation: blink 1.2s infinite; flex: none }
   @keyframes blink { 50% { opacity: .35 } }
@@ -24,6 +28,7 @@
   .warn #time { color: #fdd663; font-weight: 600 }
 </style>
 <div class="bar" id="bar">
+  <div class="controls">
   <span class="rec" title="録音中"><span class="dot"></span><span id="time">0:00</span></span>
   <span class="tools" role="group" aria-label="指し方">
     <button type="button" data-tool="point" title="指す — クリックした所に印 (Alt+1)" aria-label="指す">
@@ -44,6 +49,8 @@
     <svg viewBox="0 0 20 20"><path d="M7.5 5 3.5 9l4 4"/><path d="M4 9h7.5a4.5 4.5 0 0 1 0 9H9"/></svg>
   </button>
   <button type="button" class="stop" id="stop" title="録音を止める (Alt+S)"><svg viewBox="0 0 12 12"><rect width="12" height="12" rx="2"/></svg><span id="stop-text">止める</span></button>
+  </div>
+  <div id="notice" role="status"></div>
 </div>
 <script src="bridge.js"></script>
 <script>
@@ -95,7 +102,9 @@ listen("bar", state => {
   silenceLeft = state.silence_left_s ?? null;
   document.getElementById("count").textContent = String(state.count ?? 0);
   document.getElementById("stop").title = `録音を止める (${state.hotkey || "Alt+S"})`;
-  document.getElementById("bar").classList.toggle("problem", Boolean(state.error));
+  document.getElementById("notice").textContent = state.notice || "";
+  document.getElementById("bar").classList.toggle("notice", Boolean(state.notice));
+  document.getElementById("bar").classList.toggle("problem", Boolean(state.error || state.notice));
   document.getElementById("bar").title = state.error ? "問題: " + state.error : "";
   show();
   tick();

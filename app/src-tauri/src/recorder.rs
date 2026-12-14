@@ -5,13 +5,14 @@
 use crate::host::Conn;
 use crate::hotkey::Hotkeys;
 use crate::mark::{self, Mon};
-use crate::{audio, capture, inspect, mouse, settings, ui};
+use crate::{audio, capture, inspect, mouse, settings, tracking, ui};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Listener};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -41,11 +42,14 @@ pub enum Cmd {
     Stop(&'static str),
     Tool(u8),
     Undo,
-    Mouse(mouse::Input),
+    Mouse(mouse::Input, Option<isize>),
+    RefreshBar,
     Audio(Vec<u8>),
     AudioProblem(String),
     Inspected(mark::Done),
     Hovered(u64, Option<(Value, usize, Value)>),
+    Tracked(u64, Vec<tracking::Update>),
+    BoardReady(String),
     Status(Sender<Value>),
     Test(Value, Sender<Value>),
 }
@@ -88,8 +92,85 @@ enum Sent {
     Other,
 }
 
+/// 同じ画面構成で、板が準備を終えて安定するまでの連続した作り直しだけを数える。
+const MAX_REBUILDS: u8 = 3;
+const BOARD_TIMEOUT: Duration = Duration::from_secs(10);
+const BOARD_STABLE: Duration = Duration::from_secs(2);
+const DROPPED_MARK: &str = "画面の構成が変わったので、マークを残せませんでした";
+const NO_MARKS: &str = "マークを表示できません";
+
+struct Boards {
+    invalid: Arc<AtomicBool>,
+    waiting: HashSet<String>,
+    since: Instant,
+    attempts: u8,
+    failed: bool,
+}
+
+impl Boards {
+    fn new(gen: u64, count: usize, attempts: u8, invalid: Arc<AtomicBool>) -> Self {
+        let waiting = (0..count).map(|i| ui::overlay_label(gen, i)).collect();
+        let failed = attempts >= MAX_REBUILDS && invalid.load(Ordering::Acquire);
+        Self { invalid, waiting, since: Instant::now(), attempts, failed }
+    }
+
+    fn open(app: &AppHandle, gen: u64, mons: &[Mon], attempts: u8, break_test: bool) -> Self {
+        let result = if break_test { Err("試験用の作成失敗".to_string()) } else { ui::open_overlays(app, gen, mons) };
+        // 板を出せない場合も、録音・指摘の処理と帯は残す。
+        let invalid = result.unwrap_or_else(|e| {
+            eprintln!("印の板を作れませんでした: {e}");
+            Arc::new(AtomicBool::new(true))
+        });
+        let boards = Self::new(gen, mons.len(), attempts, invalid);
+        if boards.invalid.load(Ordering::Acquire) {
+            ui::close_boards(app);
+        }
+        boards
+    }
+
+    /// 古い世代・重複の通知は無視し、全 WebView の受信登録が済んだときだけ描き直す。
+    fn ready(&mut self, label: &str) -> bool {
+        if self.failed || self.invalid.load(Ordering::Acquire) || !self.waiting.remove(label) || !self.waiting.is_empty() {
+            return false;
+        }
+        self.since = Instant::now();
+        true
+    }
+
+    fn needs_rebuild(&mut self, changed: bool) -> bool {
+        if changed {
+            self.attempts = 0;
+            self.failed = false;
+        } else if self.failed {
+            return false;
+        } else if !self.invalid.load(Ordering::Acquire) {
+            if self.waiting.is_empty() {
+                if self.since.elapsed() >= BOARD_STABLE {
+                    self.attempts = 0;
+                }
+                return false;
+            }
+            if self.since.elapsed() < BOARD_TIMEOUT {
+                return false;
+            }
+        }
+        // 作成直後には分からない DPI のずれや、読み込みの失敗も同じ上限に含める。
+        self.failed = self.attempts >= MAX_REBUILDS;
+        true
+    }
+}
+
 struct Active {
     gen: u64,
+    /// 録音の世代はそのままに、画面構成が変わったら板だけ新しい世代にする。
+    boards: u64,
+    tracker: tracking::Tracker,
+    board_state: Boards,
+    layout_unknown: bool,
+    layout_checked: Instant,
+    dropped_at: Option<Instant>,
+    test_break_boards: bool,
+    test_stop_delay_ms: u64,
     conn: Conn,
     id: String,
     folder: String,
@@ -144,6 +225,12 @@ pub struct Recorder {
 }
 
 pub fn spawn(app: AppHandle, hotkeys: Arc<Hotkeys>, tx: Sender<Cmd>, rx: Receiver<Cmd>) {
+    let ready = tx.clone();
+    app.listen("overlay-ready", move |event| {
+        if let Ok(label) = serde_json::from_str::<String>(event.payload()) {
+            let _ = ready.send(Cmd::BoardReady(label));
+        }
+    });
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -185,10 +272,12 @@ fn silence_left_s(a: &Active) -> Option<u64> {
     (a.quiet_ms + warn >= a.silence_limit_ms).then(|| a.silence_limit_ms.saturating_sub(a.quiet_ms).div_ceil(1000))
 }
 
+fn monitor_rect(m: Mon) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h }
+}
+
 fn monitor_rects(mons: &[Mon]) -> Vec<windows::Win32::Foundation::RECT> {
-    mons.iter()
-        .map(|m| windows::Win32::Foundation::RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h })
-        .collect()
+    mons.iter().copied().map(monitor_rect).collect()
 }
 
 impl Recorder {
@@ -208,7 +297,8 @@ impl Recorder {
             }
             Cmd::Tool(tool) => self.set_tool(tool),
             Cmd::Undo => self.undo(),
-            Cmd::Mouse(input) => self.on_mouse(input),
+            Cmd::Mouse(input, display) => self.on_mouse(input, display),
+            Cmd::RefreshBar => self.bar_state(),
             Cmd::Audio(bytes) => {
                 if let Some(a) = self.active.as_mut() {
                     let (voiced, ms) = loudness(&bytes);
@@ -225,13 +315,33 @@ impl Recorder {
             Cmd::Inspected(done) => self.accept(done),
             Cmd::Hovered(gen, found) => {
                 let Some(a) = self.active.as_mut() else { return };
-                if gen != a.gen {
+                if gen != a.boards {
                     return;
                 }
                 a.hover_busy = false;
                 if let Some((event, mon, rect)) = found {
-                    ui::to_overlay(&self.app, gen, mon, json!({"kind": "hover", "rect": rect}));
+                    if a.hovered && a.tracker.hovering() {
+                        ui::to_overlay(&self.app, gen, mon, json!({"kind": "hover", "rect": rect}));
+                    }
                     self.send(json!({"type": "event", "event": event}), Sent::Other);
+                }
+            }
+            Cmd::Tracked(gen, updates) => {
+                if let Some(a) = self.active.as_mut().filter(|a| a.gen == gen) {
+                    for update in updates {
+                        a.tracker.apply(&self.app, a.boards, &a.mons, update);
+                    }
+                }
+            }
+            Cmd::BoardReady(label) => {
+                if let Some(a) = self.active.as_mut() {
+                    if a.board_state.ready(&label) {
+                        if a.test_mode && a.boards != a.gen {
+                            // 新しい板も、再送前に描画の計測を開始する。
+                            let _ = crate::testport::overlays(&self.app, a.boards, &a.mons);
+                        }
+                        a.tracker.redraw(&self.app, a.boards, &a.mons);
+                    }
                 }
             }
             Cmd::Status(reply) => {
@@ -256,9 +366,16 @@ impl Recorder {
     fn bar_state(&self) {
         if let Some(a) = &self.active {
             let hotkey = settings::load().hotkey;
+            let notice = if a.dropped_at.is_some() {
+                DROPPED_MARK
+            } else if a.board_state.failed || a.layout_unknown {
+                NO_MARKS
+            } else {
+                ""
+            };
             ui::to_bar(&self.app, a.gen, json!({"started_ms": a.started_ms, "tool": mouse::tool_name(mouse::tool()),
                 "count": a.sent.len() + a.pending.keys().filter(|n| !a.skip.contains(n)).count(),
-                "error": a.errors.last(), "hotkey": hotkey, "limit_ms": a.limit_ms,
+                "error": a.errors.last(), "notice": notice, "hotkey": hotkey, "limit_ms": a.limit_ms,
                 "silence_left_s": silence_left_s(a)}));
         }
     }
@@ -308,10 +425,12 @@ impl Recorder {
         let gen = self.gen;
         // 帯は前の回のカードと同じ右下に出るので、カードは閉じる (その回は記録の一覧に残る)
         ui::close_cards(&self.app);
-        if let Err(e) = ui::open_overlays(&self.app, gen, &mons) {
-            conn.close();
-            return self.fail_start(e);
-        }
+        let layout_unknown = mons.iter().any(|m| m.display == 0);
+        let board_state = if layout_unknown {
+            Boards::new(gen, mons.len(), 0, Arc::new(AtomicBool::new(true)))
+        } else {
+            Boards::open(&self.app, gen, &mons, 0, false)
+        };
         let (cx, cy) = cursor();
         let bar = match ui::open_bar(&self.app, gen, &primary) {
             Ok(r) => r,
@@ -325,8 +444,8 @@ impl Recorder {
         let (mtx, mrx) = channel();
         let forward = self.tx.clone();
         std::thread::spawn(move || {
-            for input in mrx {
-                if forward.send(Cmd::Mouse(input)).is_err() {
+            for (input, display) in mrx {
+                if forward.send(Cmd::Mouse(input, display)).is_err() {
                     break;
                 }
             }
@@ -357,6 +476,9 @@ impl Recorder {
             self.hotkeys.recording(true);
         }
         std::thread::spawn(move || {
+            if test_mode {
+                return; // 試験開始時の本物のカーソルの下は調べない
+            }
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
@@ -367,6 +489,14 @@ impl Recorder {
         crate::tray_state(&self.app, true);
         self.active = Some(Active {
             gen,
+            boards: gen,
+            tracker: tracking::Tracker::new(gen, self.tx.clone()),
+            board_state,
+            layout_unknown,
+            layout_checked: Instant::now(),
+            dropped_at: None,
+            test_break_boards: false,
+            test_stop_delay_ms: 0,
             conn,
             id: reply.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
             folder: reply.get("folder").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -405,7 +535,8 @@ impl Recorder {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
-            let _ = tx.send(Cmd::Tool(mouse::tool()));
+            // 帯の初期化はツールの変更ではない。描き始めた囲み・なぞりを取り消さない。
+            let _ = tx.send(Cmd::RefreshBar);
         });
     }
 
@@ -436,7 +567,7 @@ impl Recorder {
 
     fn on_reply(&mut self, reply: Value) {
         let Some(a) = self.active.as_mut() else { return };
-        let gen = a.gen;
+        let gen = a.boards;
         let kind = a.inflight.pop_front().unwrap_or(Sent::Other);
         let ok = reply.get("ok").and_then(Value::as_bool) == Some(true);
         match kind {
@@ -462,6 +593,7 @@ impl Recorder {
             }
             Sent::Point(number) => {
                 if !ok {
+                    a.tracker.forget(number);
                     a.sent.retain(|&n| n != number);
                     push_error(a, format!("{number} 番の印は受け手に断られました ({})", reply_error(&reply)));
                     let count = a.mons.len();
@@ -518,23 +650,112 @@ impl Recorder {
         mouse::set_tool(tool);
         if let Some(a) = self.active.as_mut() {
             a.drag = None;
-            ui::to_all_overlays(&self.app, a.gen, a.mons.len(), json!({"kind": "clear_live"}));
+            ui::to_all_overlays(&self.app, a.boards, a.mons.len(), json!({"kind": "clear_live"}));
         }
         self.bar_state();
     }
 
-    fn on_mouse(&mut self, input: mouse::Input) {
+    fn check_layout(&mut self, pointing: bool) {
         let Some(a) = self.active.as_mut() else { return };
-        let gen = a.gen;
+        if !pointing && a.layout_checked.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        a.layout_checked = Instant::now();
+        let Some(mons) = ui::measured_monitors(&self.app) else {
+            // 列挙失敗を別の画面構成として扱うと、再試行の上限が毎回リセットされてしまう。
+            if !a.layout_unknown {
+                a.layout_unknown = true;
+                a.board_state.invalid.store(true, Ordering::Release);
+                if a.drag.take().is_some() {
+                    a.dropped_at = Some(Instant::now());
+                }
+                a.tracker.suspend_boards();
+                ui::close_boards(&self.app);
+                self.bar_state();
+            }
+            return;
+        };
+        a.layout_unknown = false;
+        let changed = a.mons != mons;
+        if !a.board_state.needs_rebuild(changed) {
+            return;
+        }
+        ui::close_boards(&self.app);
+        a.tracker.suspend_boards();
+        a.cursor = None;
+        a.hovered = true;
+        a.hover_busy = false;
+        if changed {
+            // 同じ構成での作り直し中なら、描きかけの指摘も引き続き受け取れる。
+            if a.drag.take().is_some() {
+                a.dropped_at = Some(Instant::now());
+            }
+            a.mons = mons;
+            mouse::set_monitors(monitor_rects(&a.mons));
+            if let Some(rect) = ui::move_bar(&self.app, a.gen, &ui::primary(&self.app, &a.mons)) {
+                a.bar = rect;
+                mouse::set_pass(vec![rect]);
+            }
+        }
+        if !a.board_state.failed {
+            self.gen += 1;
+            a.boards = self.gen;
+            let attempt = a.board_state.attempts + 1;
+            a.board_state = Boards::open(&self.app, a.boards, &a.mons, attempt, a.test_break_boards);
+        }
+        if a.board_state.failed {
+            // 表示停止が確定した時点で、それ以前の一時的な通知から切り替える。
+            a.dropped_at = None;
+        }
+        self.bar_state();
+    }
+
+    fn dropped_mark(&mut self) {
+        if let Some(a) = &mut self.active {
+            a.dropped_at = Some(Instant::now());
+            self.bar_state();
+        }
+    }
+
+    fn on_mouse(&mut self, input: mouse::Input, display: Option<isize>) {
+        if !matches!(input, mouse::Input::Move(..) | mouse::Input::Wheel(..)) {
+            self.check_layout(true);
+        }
+        let Some(a) = self.active.as_mut() else { return };
+        let gen = a.boards;
+        let stale = match &input {
+            mouse::Input::Down(x, y) | mouse::Input::Up(x, y) | mouse::Input::Click(x, y, _) => {
+                a.layout_unknown || display.is_some_and(|old| {
+                    old == 0 || ui::monitor_of(&a.mons, *x, *y).is_none_or(|i| a.mons[i].display != old)
+                })
+            }
+            _ => false,
+        };
+        if stale {
+            a.drag = None;
+            ui::to_all_overlays(&self.app, gen, a.mons.len(), json!({"kind":"clear_live"}));
+            return self.dropped_mark();
+        }
         match input {
             mouse::Input::Down(x, y) => {
                 let tool = mouse::tool();
-                let mon = ui::monitor_of(&a.mons, x, y);
+                let Some(mon) = ui::monitor_of(&a.mons, x, y) else {
+                    a.drag = None;
+                    return self.dropped_mark();
+                };
                 a.drag = Some(Drag { tool, points: vec![(x, y)], started: Instant::now(), time_ms: now_ms(), mon, drawn: Instant::now() });
             }
+            mouse::Input::Wheel(x, y) => a.tracker.wheel(x, y),
             mouse::Input::Move(x, y) => {
-                let moved = a.cursor.map(|(px, py)| (px - x).abs() + (py - y).abs() > 3).unwrap_or(true);
+                let moved = a.cursor.map(|(px, py)| {
+                    (px - x).abs() + (py - y).abs() > 3
+                        || ui::monitor_of(&a.mons, px, py) != ui::monitor_of(&a.mons, x, y)
+                }).unwrap_or(true);
                 if moved {
+                    if a.hovered && a.cursor.is_some() {
+                        a.tracker.clear_hover();
+                        ui::to_all_overlays(&self.app, gen, a.mons.len(), json!({"kind":"clear_hover"}));
+                    }
                     a.cursor = Some((x, y));
                     a.moved_at = Instant::now();
                     a.hovered = false;
@@ -595,18 +816,23 @@ impl Recorder {
         shot: Option<Arc<mouse::Shot>>) {
         let Some(a) = self.active.as_mut() else { return };
         let Some(&anchor) = points.first() else { return };
+        let Some(mon_index) = ui::monitor_of(&a.mons, anchor.0, anchor.1) else {
+            return self.dropped_mark();
+        };
+        let mon = a.mons[mon_index];
+        // 操作もで先に写し始めた画面が消えた場合、同じ座標を別画面で撮り直さない。
+        if shot.as_ref().is_some_and(|s| s.rect != monitor_rect(mon)) {
+            return self.dropped_mark();
+        }
         let number = a.next;
         a.next += 1;
         a.quiet_ms = 0;
-        let mon_index = ui::monitor_of(&a.mons, anchor.0, anchor.1);
-        let mon = a.mons[mon_index];
-        let window = inspect::window_at(anchor.0, anchor.1);
+        let window = (!(a.test_mode && crate::testport::geometry_only())).then(|| inspect::window_at(anchor.0, anchor.1));
         let local: Vec<[i32; 2]> = points.iter().map(|p| [p.0 - mon.x, p.1 - mon.y]).collect();
-        ui::to_overlay(&self.app, a.gen, mon_index, json!({"kind": "mark", "number": number, "via": via, "points": local}));
-        let same_screen = |r: &windows::Win32::Foundation::RECT| {
-            r.left == mon.x && r.top == mon.y && r.right - r.left == mon.w && r.bottom - r.top == mon.h
-        };
-        let early = shot.filter(|s| same_screen(&s.rect)).and_then(|s| s.take(Duration::from_secs(2)));
+        ui::to_overlay(&self.app, a.boards, mon_index, json!({"kind": "mark", "number": number, "via": via, "points": local}));
+        let Some(window) = window else { return };
+        a.tracker.mark(number, &window, via, &points, mon_index);
+        let early = shot.and_then(|s| s.take(Duration::from_secs(2)));
         let capture_ms = if early.is_some() { time_ms } else { now_ms() };
         let shot = early.unwrap_or_else(|| capture::capture(mon.x, mon.y, mon.w, mon.h));
         let (image, problem) = match shot {
@@ -682,8 +908,9 @@ impl Recorder {
         let late: Vec<u32> = if all { late } else { late.into_iter().take(1).collect() };
         for &n in &late {
             a.pending.remove(&n);
+            a.tracker.forget(n);
             push_error(a, format!("{n} 番の印は、調べ終わらなかったので残していません"));
-            ui::to_all_overlays(&self.app, a.gen, a.mons.len(), json!({"kind": "undo", "number": n}));
+            ui::to_all_overlays(&self.app, a.boards, a.mons.len(), json!({"kind": "undo", "number": n}));
         }
         if all {
             // 取り消し済みで調べ終わらない印も外す
@@ -712,13 +939,15 @@ impl Recorder {
             }
             _ => None,
         };
-        if let (Some(n), Some(a)) = (target, self.active.as_ref()) {
-            ui::to_all_overlays(&self.app, a.gen, a.mons.len(), json!({"kind": "undo", "number": n}));
+        if let (Some(n), Some(a)) = (target, self.active.as_mut()) {
+            a.tracker.forget(n);
+            ui::to_all_overlays(&self.app, a.boards, a.mons.len(), json!({"kind": "undo", "number": n}));
         }
         self.flush();
     }
 
     fn tick(&mut self) {
+        self.check_layout(false);
         let own = std::process::id();
         let Some(a) = self.active.as_mut() else { return };
         if a.started.elapsed() >= SESSION_LIMIT {
@@ -731,22 +960,28 @@ impl Recorder {
         }
         // 無音で止まる前の 1 分は、帯に残りの秒を出す
         let left = silence_left_s(a);
-        if left != a.warn_shown {
+        let dismiss = a.dropped_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(6));
+        if dismiss || left != a.warn_shown {
+            if dismiss {
+                a.dropped_at = None;
+            }
             a.warn_shown = left;
             self.bar_state();
         }
         let Some(a) = self.active.as_mut() else { return };
-        let gen = a.gen;
+        let gen = a.boards;
         // マウスを 0.7 秒止めた所の部品
-        if a.drag.is_none() && !a.hovered && !a.hover_busy && a.moved_at.elapsed() >= Duration::from_millis(700) {
+        if a.drag.is_none() && !a.hovered && !a.hover_busy && a.moved_at.elapsed() >= Duration::from_millis(700)
+            && !(a.test_mode && crate::testport::geometry_only()) {
             if let Some((x, y)) = a.cursor {
                 a.hovered = true;
+                let Some(mon_index) = ui::monitor_of(&a.mons, x, y) else { return };
                 let on_bar = x >= a.bar.left && x < a.bar.right && y >= a.bar.top && y < a.bar.bottom;
                 let window = inspect::window_at(x, y);
                 if !on_bar && window.pid != own {
                     a.hover_busy = true;
-                    let mon_index = ui::monitor_of(&a.mons, x, y);
                     let mon = a.mons[mon_index];
+                    a.tracker.hover(&window, (x, y), mon_index);
                     let tx = self.tx.clone();
                     let time_ms = now_ms();
                     std::thread::spawn(move || {
@@ -785,9 +1020,14 @@ impl Recorder {
         // 左ボタンは、何より先にアプリへ返す
         mouse::release();
         let Some(mut a) = self.active.take() else { return };
+        ui::hide_boards(&self.app);
         self.hotkeys.recording(false);
         a.hook.take();
         a.drag = None;
+        if a.test_mode && a.test_stop_delay_ms > 0 {
+            // 試験で、保存の完了を待っている間の各板の可視状態を外から測る。
+            std::thread::sleep(Duration::from_millis(a.test_stop_delay_ms));
+        }
         let audio_problem = a.audio.take().and_then(|r| r.finish());
         self.active = Some(a);
         // 録音の終わりまでの声と、調べている途中の印を受け取る (最大 10 秒)
@@ -880,7 +1120,35 @@ impl Recorder {
     fn test(&mut self, cmd: Value) -> Value {
         let kind = cmd.get("cmd").and_then(Value::as_str).unwrap_or("");
         match kind {
+            "track_test" => self.active.as_ref().map(|a| a.tracker.test(&cmd)).unwrap_or(Value::Null),
+            "break_boards" => {
+                if let Some(a) = &mut self.active {
+                    a.test_break_boards = true;
+                    a.board_state.invalid.store(true, Ordering::Release);
+                }
+                self.check_layout(true);
+                self.status()
+            }
+            "board_status" => match self.active.as_ref() {
+                Some(a) => json!({"attempts": a.board_state.attempts, "failed": a.board_state.failed,
+                    "generation": a.boards, "message": ui::bar_message(&self.app, a.gen),
+                    "waiting": a.board_state.waiting.len()}),
+                None => Value::Null,
+            },
+            "overlays" => match &self.active {
+                Some(a) => crate::testport::overlays(&self.app, a.boards, &a.mons),
+                None => json!({"boards": []}),
+            },
+            "clear_preview" if crate::testport::geometry_only() => {
+                if let Some(a) = &self.active {
+                    ui::to_all_overlays(&self.app, a.boards, a.mons.len(), json!({"kind":"undo","number":a.next - 1}));
+                }
+                self.status()
+            }
             "toggle" => {
+                if let Some(a) = &mut self.active {
+                    a.test_stop_delay_ms = cmd.get("stop_delay_ms").and_then(Value::as_u64).unwrap_or(0).min(2000);
+                }
                 self.handle(Cmd::Toggle);
                 self.status()
             }
@@ -903,11 +1171,15 @@ impl Recorder {
                     let input = match name {
                         "down" => mouse::Input::Down(x, y),
                         "up" => mouse::Input::Up(x, y),
+                        "wheel" => mouse::Input::Wheel(x, y),
                         // 見張りと同じく、クリックの前に写し始める
+                        "click" if crate::testport::geometry_only() => mouse::Input::Click(x, y, None),
                         "click" => mouse::Input::Click(x, y, mouse::shot_before_click(x, y)),
                         _ => mouse::Input::Move(x, y),
                     };
-                    self.on_mouse(input);
+                    // 同じ座標の別画面から届いた古い操作も再現できる。
+                    let display = step.get(3).and_then(Value::as_i64).map(|v| v as isize);
+                    self.on_mouse(input, display);
                     std::thread::sleep(Duration::from_millis(gap));
                 }
                 self.status()
@@ -952,6 +1224,47 @@ pub fn urlencode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_current_boards_can_finish_loading_and_reset_retries() {
+        let mut b = Boards::new(7, 2, 2, Arc::new(AtomicBool::new(false)));
+        assert!(!b.ready("overlay-6-1"));
+        assert!(!b.ready("overlay-7-0"));
+        assert!(!b.ready("overlay-7-0"));
+        assert!(b.ready("overlay-7-1"));
+        assert!(!b.ready("overlay-7-1"));
+        assert!(!b.needs_rebuild(false));
+        assert_eq!(b.attempts, 2);
+        b.since -= BOARD_STABLE;
+        assert!(!b.needs_rebuild(false));
+        assert_eq!(b.attempts, 0);
+    }
+
+    #[test]
+    fn repeated_failure_stops_until_the_layout_changes() {
+        let mut b = Boards::new(7, 2, MAX_REBUILDS, Arc::new(AtomicBool::new(true)));
+        assert!(b.failed);
+        assert!(!b.needs_rebuild(false));
+        assert!(b.needs_rebuild(true));
+        assert!(!b.failed);
+        assert_eq!(b.attempts, 0);
+    }
+
+    #[test]
+    fn late_dpi_change_and_missing_ready_signal_share_the_limit() {
+        for bad_dpi in [false, true] {
+            let mut b = Boards::new(7, 2, MAX_REBUILDS, Arc::new(AtomicBool::new(false)));
+            assert!(!b.needs_rebuild(false));
+            if bad_dpi {
+                b.invalid.store(true, Ordering::Release);
+            } else {
+                b.since -= BOARD_TIMEOUT;
+            }
+            assert!(b.needs_rebuild(false)); // 失敗した板を片付ける
+            assert!(b.failed);
+            assert!(!b.needs_rebuild(false)); // 同じ構成ではもう作らない
+        }
+    }
 
     #[test]
     fn base64_matches_known_values() {
