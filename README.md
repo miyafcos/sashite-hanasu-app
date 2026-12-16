@@ -142,7 +142,7 @@ C:\Users\you\sashite-hanasu-app\captures\20261211-172142_b065fcc35c16\指摘.md 
 
 - Windows 10 (2004 以降)・Windows 11 (macOS 版は準備中)
 - 話す言葉は日本語。画面の文字の読み取りには、Windows の日本語の言語パックが要ります
-- 書き起こしには NVIDIA の GPU (CUDA 12 と cuBLAS・cuDNN) が要ります。モデルは [faster-whisper](https://github.com/SYSTRAN/faster-whisper) の `mobiuslabsgmbh/faster-whisper-large-v3-turbo` です
+- 書き起こしは CPU だけで動きます (GPU は要りません)。モデルは Parakeet 株式会社の日本語専用の音声認識モデル [Kanaria v1.0](https://huggingface.co/Parakeet-Inc/kanaria) (約 290 MB) です
 
 ## 入れ方
 
@@ -151,8 +151,12 @@ C:\Users\you\sashite-hanasu-app\captures\20261211-172142_b065fcc35c16\指摘.md 
 
    ```
    python -m pip install faster-whisper pillow
-   python -c "from huggingface_hub import snapshot_download; snapshot_download('mobiuslabsgmbh/faster-whisper-large-v3-turbo')"
+   python -c "from huggingface_hub import snapshot_download; snapshot_download('Parakeet-Inc/kanaria', revision='v1.0', allow_patterns=['onnx/v1_0/encoder.q8.onnx', 'onnx/v1_0/decoder.onnx', 'onnx/v1_0/joiner.onnx', 'onnx/v1_0/tokens.txt', 'onnx/v1_0/model.json'])"
    ```
+
+   モデルは最初に 1 回だけ取ります。書き起こしの間はネットにつなぎません (faster-whisper は声の読み込みと、声のある区間の切り出しに使います)。
+
+   NVIDIA の GPU (CUDA 12 と cuBLAS・cuDNN) がある PC では、前の方式の faster-whisper large-v3-turbo も使えます。`host/config.json` に `"asr_engine": "whisper"` を足し、モデル `mobiuslabsgmbh/faster-whisper-large-v3-turbo` を同じように取ります。
 
 3. アプリを作る
 
@@ -202,3 +206,5 @@ python -m pytest
 ## ライセンス
 
 [MIT](LICENSE)
+
+書き起こしのモデル [Kanaria v1.0](https://huggingface.co/Parakeet-Inc/kanaria) は Parakeet 株式会社の物で、Apache License 2.0 で配られています (このリポには含みません)。

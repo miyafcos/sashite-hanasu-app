@@ -9,6 +9,8 @@ HERE = Path(__file__).resolve().parent
 MODEL_NAME = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 SILENCE_BREAK_MS = 900
 USE_HOTWORDS = False
+ENGINES = ("kanaria", "whisper")
+DEFAULT_ENGINE = "kanaria"
 
 
 def spelling(text):
@@ -128,7 +130,21 @@ def local_model():
     return model
 
 
-def transcribe(audio, started_ms, navigation_ms=(), *, hotwords=None):
+def transcribe(audio, started_ms, navigation_ms=(), *, hotwords=None, engine=None):
+    """engine は "kanaria" (CPU・日本語専用・既定) か "whisper" (GPU の faster-whisper large-v3-turbo)。"""
+    engine = engine or DEFAULT_ENGINE
+    if engine not in ENGINES:
+        raise ValueError(f"書き起こしの方式 {engine!r} は使えません。{' か '.join(ENGINES)} にしてください。")
+    if engine == "kanaria":
+        from host.asr_kanaria import transcribe as kanaria
+
+        result = kanaria(audio, started_ms)
+        kept, removed = filter_phrases(utterances(result["segments"], navigation_ms), excluded_phrases())
+        return {**result, "segments": kept, "excluded": removed}
+    return transcribe_whisper(audio, started_ms, navigation_ms, hotwords=hotwords)
+
+
+def transcribe_whisper(audio, started_ms, navigation_ms=(), *, hotwords=None):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     from faster_whisper import WhisperModel
@@ -159,7 +175,7 @@ def transcribe(audio, started_ms, navigation_ms=(), *, hotwords=None):
     finished = time.perf_counter()
     kept, removed = filter_phrases(utterances(captured, navigation_ms), excluded_phrases())
     return {
-        "model": MODEL_NAME, "snapshot": model_path.name, "device": "cuda", "compute_type": "float16",
+        "engine": "whisper", "model": MODEL_NAME, "snapshot": model_path.name, "device": "cuda", "compute_type": "float16",
         "language": "ja", "vad_filter": True, "word_timestamps": True, "hotwords": enabled,
         "faster_whisper_version": importlib.metadata.version("faster-whisper"),
         "duration_seconds": info.duration, "after_vad_seconds": info.duration_after_vad,

@@ -174,7 +174,7 @@ def test_failed_close_is_saved_as_interrupted(sandbox, monkeypatch):
     assert meta["status"] in ("interrupted", "needs_recovery") and meta["end_reason"] == "connection_closed"
 
 
-def fake_transcript(_stream, started_ms, _navigation):
+def fake_transcript(_stream, started_ms, _navigation, **_options):
     def word(text, start, end):
         return {"text": text, "start_ms": started_ms + start, "end_ms": started_ms + end, "probability": 0.9}
 
@@ -220,7 +220,7 @@ def test_process_keeps_points_when_transcription_fails(sandbox, monkeypatch):
     saved = folder / "sessions" / answers[0]["id"]
     import host.transcribe
 
-    def broken(*_args):
+    def broken(*_args, **_options):
         raise RuntimeError("CUDA out of memory")
 
     monkeypatch.setattr(host.transcribe, "transcribe", broken)

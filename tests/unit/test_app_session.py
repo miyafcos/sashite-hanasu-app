@@ -75,7 +75,7 @@ def test_app_session_is_processed_from_the_wav_with_app_wording(sandbox, monkeyp
     saved = folder / "sessions" / answers[0]["id"]
     heard = []
 
-    def fake(stream, started_ms, _navigation):
+    def fake(stream, started_ms, _navigation, **_options):
         heard.append(stream.read(4))
         word = {"text": "ここ", "start_ms": started_ms + 2_000, "end_ms": started_ms + 2_300, "probability": 0.9}
         return {"segments": [{"start_ms": started_ms + 2_000, "end_ms": started_ms + 2_500, "text": "ここずれてる",

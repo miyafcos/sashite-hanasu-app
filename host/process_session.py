@@ -13,7 +13,7 @@ if __package__ in (None, ""):
 
 from host import protocol as p
 from host.catalog import ID_PATTERN
-from host.host import config_path, output_root
+from host.host import config_path, read_config
 from host.render import Record, markdown, plain, review_html
 from host.storage import local_path, open_file, ordinary_path, session_lock
 
@@ -143,7 +143,7 @@ def empty_transcript():
 
 @contextmanager
 def transcribe_turn(root, on_wait):
-    """書き起こしは 1 本ずつ順に行う (GPU に同じモデルを 2 本載せない)。順番が来るまで待つ。
+    """書き起こしは 1 本ずつ順に行う (同じモデルを 2 本動かして CPU・GPU を取り合わない)。順番が来るまで待つ。
     ponytail: 待つ時間に上限はない。前の書き起こしが固まったら、その処理を止めれば次へ進む (一覧では「順番待ち」のまま)。"""
     lock_path = p.local_file(root, ".transcribe.lock")
     try:
@@ -226,7 +226,7 @@ def rerender(folder):
 
 
 def process(folder):
-    root = output_root(config_path())
+    config, root = read_config(config_path())
     folder = local_path(folder)
     if folder.parent != root or not ID_PATTERN.fullmatch(folder.name):
         raise ValueError("受け手の保存先の直下にある、1 回分のフォルダを指定してください。")
@@ -266,7 +266,8 @@ def process(folder):
                     try:
                         with transcribe_turn(root, mark_queued):
                             from host.transcribe import transcribe
-                            transcript = transcribe(stream, session["started_ms"], screen_changes(rows))
+                            transcript = transcribe(stream, session["started_ms"], screen_changes(rows),
+                                                    engine=config.get("asr_engine"))
                     except Exception as exc:  # 書き起こしが落ちても、写真と指した物は残す。
                         session["transcribe_error"] = f"{type(exc).__name__}: {exc}"
             session.pop("queued", None)
